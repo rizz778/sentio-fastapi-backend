@@ -15,6 +15,7 @@ import logging
 import time
 from typing import Any, Callable, Coroutine, Dict, Optional
 
+from core.telemetry import telemetry
 from services.redis_service import redis_service
 from services.distress_service import distress_service
 from services.memory_service import memory_service
@@ -40,6 +41,7 @@ class TurnProcessor:
         Processes a completed user turn.
         Runs as a background task to keep the live audio stream non-blocking.
         """
+        start = time.perf_counter()
         try:
             timestamp_ms = int(time.time() * 1000)
             user_iso_timestamp = datetime.datetime.fromtimestamp(
@@ -79,6 +81,13 @@ class TurnProcessor:
             # 5. Notify callback to push DistressUpdate over gRPC to client
             await on_distress_ready(distress_score, emotion, timestamp_ms)
 
+            telemetry.increment("user_turns")
+            telemetry.record_latency(
+                "user_turn_total_ms",
+                (time.perf_counter() - start) * 1000.0,
+                session_id=session_id,
+                extra={"emotion": emotion, "distress": distress_score},
+            )
             logger.info(
                 f"[TurnProcessor] User turn processed: session={session_id} "
                 f"user={user_id} emotion={emotion} distress={distress_score:.1f}"
@@ -100,6 +109,7 @@ class TurnProcessor:
         """
         Processes a completed model turn (persists to Redis sliding window and Node backend).
         """
+        start = time.perf_counter()
         try:
             timestamp_ms = int(time.time() * 1000)
             model_iso_timestamp = datetime.datetime.fromtimestamp(
@@ -144,6 +154,12 @@ class TurnProcessor:
                     )
                 )
 
+            telemetry.increment("model_turns")
+            telemetry.record_latency(
+                "model_turn_dispatch_ms",
+                (time.perf_counter() - start) * 1000.0,
+                session_id=session_id,
+            )
             logger.debug(
                 f"[TurnProcessor] Model turn persisted & memory consolidation queued for session={session_id}"
             )

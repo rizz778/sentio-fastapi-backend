@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     ENABLE_FILE_LOGGING: bool = False
     ENABLE_CONSOLE_LOGGING: bool = True
 
+    # Global OpenTelemetry Observability (service-level, no ephemeral instance IDs)
+    OTEL_ENABLED: bool = False
+    OTEL_SERVICE_NAME: str = "sentio-fastapi-backend"
+    OTEL_EXPORTER_OTLP_ENDPOINT: Optional[str] = None
+    OTEL_EXPORTER_OTLP_HEADERS: Optional[str] = None
+    OTEL_METRIC_EXPORT_INTERVAL_MS: int = 15000
+
     # Gemini Models, Voice & Keys
     GEMINI_API_KEY: Optional[str] = None
     GEMINI_API_VERSION: str = "v1beta"

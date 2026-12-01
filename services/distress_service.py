@@ -9,10 +9,12 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
 from core.config import settings
+from core.telemetry import telemetry
 from prompts.distress import build_distress_prompt
 
 logger = logging.getLogger(__name__)
@@ -51,12 +53,18 @@ class DistressService:
             return {"distressScore": 0.0, "emotion": "neutral"}
 
         prompt = build_distress_prompt(text, conversation_history)
+        start = time.perf_counter()
 
         try:
             response = client.models.generate_content(
                 model=settings.GEMINI_DISTRESS_MODEL,
                 contents=prompt,
             )
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            token_stats = telemetry.extract_usage_tokens(response)
+            telemetry.record_latency("distress_llm_ms", elapsed_ms)
+            telemetry.record_tokens("distress_llm", **token_stats)
+
             raw_text = ""
             if (
                 response.candidates
@@ -95,12 +103,16 @@ class DistressService:
                         break
 
             clamped_distress = max(0.0, min(10.0, distress))
+            if clamped_distress >= 7.0:
+                telemetry.increment("crisis_alerts")
             logger.info(
                 f"[DistressService] Assessed turn: distress={clamped_distress:.1f}, emotion={emotion}"
             )
             return {"distressScore": clamped_distress, "emotion": emotion}
 
         except Exception as e:
+            telemetry.record_latency("distress_llm_ms", (time.perf_counter() - start) * 1000.0, extra={"error": True})
+            telemetry.increment("distress_llm_errors")
             logger.warning(f"[DistressService] Error assessing distress and emotion: {e}")
             return {"distressScore": 0.0, "emotion": "neutral"}
 

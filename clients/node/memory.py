@@ -6,8 +6,10 @@ Extends BaseNodeClient for consistent URL candidate handling, auth headers, and 
 """
 
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from clients.node.base import BaseNodeClient
+from core.telemetry import telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -85,12 +87,28 @@ class MemoryClient(BaseNodeClient):
             "limit": limit,
         }
 
+        start = time.perf_counter()
         res = await self._request("POST", "api/episodes/search", headers=headers, json=payload, timeout=5.0)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
         if res and res.status_code == 200:
             data = res.json()
-            return data.get("matches", [])
+            engine = data.get("engine", "unknown")
+            if engine == "atlas_vector_search":
+                telemetry.increment("vector_search_atlas")
+            elif engine == "in_memory_fallback":
+                telemetry.increment("vector_search_fallback")
+            matches = data.get("matches", [])
+            telemetry.record_latency(
+                "vector_search_ms",
+                elapsed_ms,
+                extra={"engine": engine, "matches": len(matches)},
+            )
+            return matches
         elif res:
+            telemetry.record_latency("vector_search_ms", elapsed_ms, extra={"status": res.status_code})
             logger.warning(f"[MemoryClient] Search episodes returned {res.status_code}: {res.text}")
+        else:
+            telemetry.record_latency("vector_search_ms", elapsed_ms, extra={"error": True})
         return []
 
     async def patch_episode(

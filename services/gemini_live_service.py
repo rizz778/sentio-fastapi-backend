@@ -22,6 +22,7 @@ from google import genai
 from google.genai import types
 
 from core.config import settings
+from core.telemetry import telemetry
 from prompts.chat import build_chat_system_instruction
 from services.redis_service import redis_service
 from tools.definitions import get_tool_declarations
@@ -63,6 +64,7 @@ class GeminiLiveSession:
         self._response_modalities: Optional[List[str]] = None
         self._resume_handle: Optional[str] = None
         self._last_activity_time: float = time.time()
+        self._pending_turn_started_at: Optional[float] = None
 
     @property
     def is_connected(self) -> bool:
@@ -289,6 +291,7 @@ class GeminiLiveSession:
                     parts=[types.Part.from_text(text=text)],
                 )
             ]
+            self._pending_turn_started_at = time.perf_counter()
             await self._session.send_client_content(
                 turns=turns, turn_complete=True
             )
@@ -427,6 +430,14 @@ class GeminiLiveSession:
                             for part in model_turn.parts:
                                 # Audio output
                                 if part.inline_data:
+                                    if self._pending_turn_started_at is not None:
+                                        telemetry.record_latency(
+                                            "live_ttfb_ms",
+                                            (time.perf_counter() - self._pending_turn_started_at) * 1000.0,
+                                            session_id=self.session_id,
+                                            extra={"modality": "audio"},
+                                        )
+                                        self._pending_turn_started_at = None
                                     audio_bytes = part.inline_data.data
                                     mime = part.inline_data.mime_type or "audio/pcm;rate=24000"
                                     await self.on_event({
@@ -436,6 +447,14 @@ class GeminiLiveSession:
                                     })
                                 # Text output (accumulate streaming chunks for text modality)
                                 if part.text:
+                                    if self._pending_turn_started_at is not None:
+                                        telemetry.record_latency(
+                                            "live_ttfb_ms",
+                                            (time.perf_counter() - self._pending_turn_started_at) * 1000.0,
+                                            session_id=self.session_id,
+                                            extra={"modality": "text"},
+                                        )
+                                        self._pending_turn_started_at = None
                                     accumulated_text += part.text
                                     await self.on_event({
                                         "type": "model_transcript",
@@ -448,6 +467,14 @@ class GeminiLiveSession:
                             server_content, "output_transcription", None
                         )
                         if output_transcription and output_transcription.text:
+                            if self._pending_turn_started_at is not None:
+                                telemetry.record_latency(
+                                    "live_ttfb_ms",
+                                    (time.perf_counter() - self._pending_turn_started_at) * 1000.0,
+                                    session_id=self.session_id,
+                                    extra={"modality": "transcript"},
+                                )
+                                self._pending_turn_started_at = None
                             accumulated_text += output_transcription.text
                             await self.on_event({
                                 "type": "model_transcript",
@@ -460,6 +487,7 @@ class GeminiLiveSession:
                             server_content, "input_transcription", None
                         )
                         if input_transcription and input_transcription.text:
+                            self._pending_turn_started_at = time.perf_counter()
                             await self.on_event({
                                 "type": "user_transcript",
                                 "text": input_transcription.text,
@@ -509,9 +537,19 @@ class GeminiLiveSession:
                     # Usage metadata
                     if getattr(response, "usage_metadata", None):
                         usage = response.usage_metadata
+                        total_tokens = getattr(usage, "total_token_count", 0) or 0
+                        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+                        output_tokens = getattr(usage, "response_token_count", 0) or getattr(usage, "candidates_token_count", 0) or 0
+                        telemetry.record_tokens(
+                            "live_session",
+                            prompt_tokens=prompt_tokens,
+                            output_tokens=output_tokens,
+                            total_tokens=total_tokens,
+                            session_id=self.session_id,
+                        )
                         await self.on_event({
                             "type": "usage_update",
-                            "total_tokens": getattr(usage, "total_token_count", 0),
+                            "total_tokens": total_tokens,
                         })
                         continue
 

@@ -6,6 +6,8 @@ from typing import Any, AsyncIterable, Dict, Optional
 from proto import sentio_gateway_pb2 as pb2
 from proto import sentio_gateway_pb2_grpc as pb2_grpc
 from core.config import settings
+from core.otel import extract_grpc_trace_context
+from core.telemetry import telemetry
 from prompts.chat import build_chat_system_instruction
 from services.gemini_live_service import GeminiLiveSession
 from services.redis_service import redis_service
@@ -38,6 +40,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
         gemini_session: Optional[GeminiLiveSession] = None
         session_initialized = False
         last_persisted_model_turn: Optional[str] = None
+        parent_trace_ctx = extract_grpc_trace_context(context)
 
         async def on_distress_ready(distress_score: float, emotion: str, timestamp_ms: int) -> None:
             """Callback from TurnProcessor when distress scoring completes for a user turn."""
@@ -177,6 +180,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                     payload_field = client_event.WhichOneof("payload")
 
                     if payload_field == "session_init":
+                        init_start = time.perf_counter()
                         init = client_event.session_init
                         session_id = init.session_id
                         user_id = init.user_id
@@ -194,80 +198,99 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                         )
 
                         # 1. Parallel fetch/cache of user profile, session history, rolling summary, resume handle, and unresolved memories
-                        profile_task = asyncio.create_task(
-                            self._resolve_user_profile(user_id, auth_token, session_id)
-                        )
-                        history_task = asyncio.create_task(
-                            self._resolve_session_history(session_id, auth_token, user_id)
-                        )
-                        summary_task = asyncio.create_task(
-                            self._resolve_session_summary(session_id, auth_token, user_id)
-                        )
-                        resume_handle_task = asyncio.create_task(
-                            redis_service.get_gemini_resume_handle(session_id)
-                        )
-                        unresolved_episodes_task = asyncio.create_task(
-                            memory_service.recall_unresolved_episodes(user_id, limit=3, auth_token=auth_token)
-                        )
-
-                        user_profile, prior_messages, conversation_summary, resume_handle, unresolved_episodes = await asyncio.gather(
-                            profile_task, history_task, summary_task, resume_handle_task, unresolved_episodes_task
-                        )
-
-                        profile_name = None
-                        if isinstance(user_profile, dict):
-                            p_data = user_profile.get("userProfile") if isinstance(user_profile.get("userProfile"), dict) else user_profile
-                            profile_name = p_data.get("name")
-                        logger.info(
-                            f"[gRPC] Resolved context for session={session_id}: name={profile_name}, "
-                            f"keys={list(user_profile.keys()) if isinstance(user_profile, dict) else None}, "
-                            f"has_summary={bool(conversation_summary)}, prior_messages={len(prior_messages)}, "
-                            f"unresolved_memories={len(unresolved_episodes)}"
-                        )
-
-                        # 2. Build system instruction with proactive unresolved memories injection
-                        system_instruction = build_chat_system_instruction(
-                            user_profile=user_profile,
-                            conversation_summary=conversation_summary,
-                            conversation_history=prior_messages,
-                            unresolved_episodes=unresolved_episodes,
-                            custom_instruction=settings.DEFAULT_SYSTEM_INSTRUCTION,
-                        )
-
-                        # 3. Instantiate and connect Gemini Live session
-                        gemini_session = GeminiLiveSession(
-                            session_id=session_id,
-                            user_id=user_id,
-                            on_event=handle_gemini_event,
-                            auth_token=auth_token,
-                        )
-
-                        # Connect opens session, applies client config, and injects Redis history.
-                        # If a cached resumption handle has expired on Google's end, clear it and retry fresh.
-                        try:
-                            await gemini_session.connect(
-                                system_instruction=system_instruction,
-                                voice_name=voice_name,
-                                response_modalities=response_modalities,
-                                resume_handle=resume_handle,
+                        with telemetry.span(
+                            "sentio.session_init",
+                            context=parent_trace_ctx,
+                            attributes={"session.id": session_id},
+                        ):
+                            ctx_start = time.perf_counter()
+                            profile_task = asyncio.create_task(
+                                self._resolve_user_profile(user_id, auth_token, session_id)
                             )
-                        except Exception as conn_err:
-                            err_str = str(conn_err).lower()
-                            if resume_handle and ("not found" in err_str or "expired" in err_str or "1008" in err_str):
-                                logger.warning(
-                                    f"[gRPC] Gemini session resumption failed ({conn_err}), clearing stale handle and connecting fresh..."
-                                )
-                                await redis_service.clear_gemini_resume_handle(session_id)
+                            history_task = asyncio.create_task(
+                                self._resolve_session_history(session_id, auth_token, user_id)
+                            )
+                            summary_task = asyncio.create_task(
+                                self._resolve_session_summary(session_id, auth_token, user_id)
+                            )
+                            resume_handle_task = asyncio.create_task(
+                                redis_service.get_gemini_resume_handle(session_id)
+                            )
+                            unresolved_episodes_task = asyncio.create_task(
+                                memory_service.recall_unresolved_episodes(user_id, limit=3, auth_token=auth_token)
+                            )
+
+                            user_profile, prior_messages, conversation_summary, resume_handle, unresolved_episodes = await asyncio.gather(
+                                profile_task, history_task, summary_task, resume_handle_task, unresolved_episodes_task
+                            )
+                            telemetry.record_latency(
+                                "session_context_fetch_ms",
+                                (time.perf_counter() - ctx_start) * 1000.0,
+                                session_id=session_id,
+                                extra={"prior_msgs": len(prior_messages), "unresolved": len(unresolved_episodes)},
+                            )
+
+                            profile_name = None
+                            if isinstance(user_profile, dict):
+                                p_data = user_profile.get("userProfile") if isinstance(user_profile.get("userProfile"), dict) else user_profile
+                                profile_name = p_data.get("name")
+                            logger.info(
+                                f"[gRPC] Resolved context for session={session_id}: name={profile_name}, "
+                                f"keys={list(user_profile.keys()) if isinstance(user_profile, dict) else None}, "
+                                f"has_summary={bool(conversation_summary)}, prior_messages={len(prior_messages)}, "
+                                f"unresolved_memories={len(unresolved_episodes)}"
+                            )
+
+                            # 2. Build system instruction with proactive unresolved memories injection
+                            system_instruction = build_chat_system_instruction(
+                                user_profile=user_profile,
+                                conversation_summary=conversation_summary,
+                                conversation_history=prior_messages,
+                                unresolved_episodes=unresolved_episodes,
+                                custom_instruction=settings.DEFAULT_SYSTEM_INSTRUCTION,
+                            )
+
+                            # 3. Instantiate and connect Gemini Live session
+                            gemini_session = GeminiLiveSession(
+                                session_id=session_id,
+                                user_id=user_id,
+                                on_event=handle_gemini_event,
+                                auth_token=auth_token,
+                            )
+
+                            # Connect opens session, applies client config, and injects Redis history.
+                            # If a cached resumption handle has expired on Google's end, clear it and retry fresh.
+                            try:
                                 await gemini_session.connect(
                                     system_instruction=system_instruction,
                                     voice_name=voice_name,
                                     response_modalities=response_modalities,
-                                    resume_handle=None,
+                                    resume_handle=resume_handle,
                                 )
-                            else:
-                                raise conn_err
+                            except Exception as conn_err:
+                                err_str = str(conn_err).lower()
+                                if resume_handle and ("not found" in err_str or "expired" in err_str or "1008" in err_str):
+                                    logger.warning(
+                                        f"[gRPC] Gemini session resumption failed ({conn_err}), clearing stale handle and connecting fresh..."
+                                    )
+                                    await redis_service.clear_gemini_resume_handle(session_id)
+                                    await gemini_session.connect(
+                                        system_instruction=system_instruction,
+                                        voice_name=voice_name,
+                                        response_modalities=response_modalities,
+                                        resume_handle=None,
+                                    )
+                                else:
+                                    raise conn_err
 
                         session_initialized = True
+                        telemetry.increment("sessions_initialized")
+                        telemetry.record_latency(
+                            "session_init_ms",
+                            (time.perf_counter() - init_start) * 1000.0,
+                            session_id=session_id,
+                            extra={"rehydrated": bool(resume_handle)},
+                        )
 
                         # 4. Acknowledge readiness to Gateway SessionBridge
                         ready_event = pb2.ServerEvent(

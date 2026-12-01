@@ -7,7 +7,9 @@ the tool matcher registry, executes it, and returns the result safely.
 """
 
 import logging
+import time
 from typing import Any, Callable, Coroutine, Dict, Optional
+from core.telemetry import telemetry
 from tools.matchers import TOOL_MATCHER, get_tool_handler
 
 logger = logging.getLogger(__name__)
@@ -47,7 +49,9 @@ class ToolDispatcher:
         context = context or {}
         handler = self._matcher.get(tool_name) or get_tool_handler(tool_name)
 
+        telemetry.increment("tool_calls_total")
         if not handler:
+            telemetry.increment("tool_calls_failed")
             logger.warning(f"[ToolDispatcher] No handler matched for tool: '{tool_name}'")
             return {
                 "status": "error",
@@ -56,20 +60,40 @@ class ToolDispatcher:
             }
 
         logger.info(f"[ToolDispatcher] Executing tool '{tool_name}' with args={args}")
-        try:
-            result = await handler(args, context)
-            return {
-                "status": "success",
-                "tool": tool_name,
-                "result": result,
-            }
-        except Exception as e:
-            logger.error(f"[ToolDispatcher] Error executing tool '{tool_name}': {e}", exc_info=True)
-            return {
-                "status": "error",
-                "tool": tool_name,
-                "error": str(e),
-            }
+        start = time.perf_counter()
+        with telemetry.span(
+            f"sentio.tool.{tool_name}",
+            attributes={"tool.name": tool_name, "session.id": context.get("session_id")},
+        ):
+            try:
+                result = await handler(args, context)
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                telemetry.record_latency(
+                    "tool_dispatch_ms",
+                    elapsed_ms,
+                    session_id=context.get("session_id"),
+                    extra={"tool": tool_name, "status": "success"},
+                )
+                return {
+                    "status": "success",
+                    "tool": tool_name,
+                    "result": result,
+                }
+            except Exception as e:
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                telemetry.increment("tool_calls_failed")
+                telemetry.record_latency(
+                    "tool_dispatch_ms",
+                    elapsed_ms,
+                    session_id=context.get("session_id"),
+                    extra={"tool": tool_name, "status": "error"},
+                )
+                logger.error(f"[ToolDispatcher] Error executing tool '{tool_name}': {e}", exc_info=True)
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "error": str(e),
+                }
 
 
 tool_dispatcher = ToolDispatcher()

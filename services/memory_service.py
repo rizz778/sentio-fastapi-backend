@@ -13,10 +13,12 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
 from core.config import settings
+from core.telemetry import telemetry
 from prompts.memory_consolidation import build_memory_consolidation_prompt
 from services.redis_service import redis_service
 from clients.node.session import session_client
@@ -64,6 +66,7 @@ class MemoryService:
         candidate_models = [target_model, "gemini-embedding-001", "models/gemini-embedding-001"]
         # Remove duplicates while preserving order
         candidate_models = list(dict.fromkeys(candidate_models))
+        embed_start = time.perf_counter()
 
         for model_name in candidate_models:
             # 1. Try with output_dimensionality=768 for compact vector indexing
@@ -76,6 +79,12 @@ class MemoryService:
                 if response.embeddings and len(response.embeddings) > 0:
                     values = response.embeddings[0].values
                     if values and isinstance(values, list):
+                        telemetry.increment("embeddings_generated")
+                        telemetry.record_latency(
+                            "embedding_ms",
+                            (time.perf_counter() - embed_start) * 1000.0,
+                            extra={"model": model_name, "dims": len(values)},
+                        )
                         logger.debug(f"[MemoryService] Generated {len(values)}-dim embedding with '{model_name}'")
                         return values
             except Exception as e:
@@ -90,6 +99,12 @@ class MemoryService:
                 if response.embeddings and len(response.embeddings) > 0:
                     values = response.embeddings[0].values
                     if values and isinstance(values, list):
+                        telemetry.increment("embeddings_generated")
+                        telemetry.record_latency(
+                            "embedding_ms",
+                            (time.perf_counter() - embed_start) * 1000.0,
+                            extra={"model": model_name, "dims": len(values)},
+                        )
                         logger.debug(f"[MemoryService] Generated standard embedding with '{model_name}'")
                         return values
             except Exception as e:
@@ -97,6 +112,8 @@ class MemoryService:
                     f"[MemoryService] Embedding generation attempt with '{model_name}' failed: {e}"
                 )
 
+        telemetry.increment("embeddings_failed")
+        telemetry.record_latency("embedding_ms", (time.perf_counter() - embed_start) * 1000.0, extra={"error": True})
         logger.error(f"[MemoryService] All embedding attempts failed for text ({len(text)} chars)")
         return []
 
@@ -126,12 +143,17 @@ class MemoryService:
             model_text=model_text,
             recent_context=recent_context,
         )
+        start = time.perf_counter()
 
         try:
             response = client.models.generate_content(
                 model=settings.GEMINI_TEXT_MODEL,
                 contents=prompt,
             )
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            token_stats = telemetry.extract_usage_tokens(response)
+            telemetry.record_latency("memory_consolidation_llm_ms", elapsed_ms)
+            telemetry.record_tokens("memory_llm", **token_stats)
 
             raw_text = ""
             if (
@@ -185,6 +207,7 @@ class MemoryService:
         4. Writes updated rolling summary to Redis and persists back to MongoDB.
         5. If salient episode detected, computes vector embedding and creates episode record.
         """
+        total_start = time.perf_counter()
         try:
             # 1. Fetch existing summary (Redis -> Mongo fallback)
             existing_summary = await redis_service.get_session_summary(session_id)
@@ -221,12 +244,14 @@ class MemoryService:
                     auth_token=auth_token,
                     user_id=user_id,
                 )
+                telemetry.increment("summaries_updated")
                 logger.info(
                     f"[MemoryService] Session summary updated for session {session_id} (~{len(updated_summary.split())} words)"
                 )
 
             # 5. Handle salient episodic memory
             salient_episode = result.get("salientEpisode")
+            is_salient = False
             if (
                 isinstance(salient_episode, dict)
                 and salient_episode.get("isSalient")
@@ -234,6 +259,7 @@ class MemoryService:
             ):
                 event_summary = (salient_episode.get("eventSummary") or "").strip()
                 if event_summary:
+                    is_salient = True
                     # Generate 768-dim vector embedding of the event summary
                     embedding = await self.embed_text_async(event_summary)
                     if embedding:
@@ -247,13 +273,23 @@ class MemoryService:
                         auth_token=auth_token,
                     )
                     if created_ep:
+                        telemetry.increment("episodes_extracted")
                         logger.info(
                             f"[MemoryService] 💾 Salient episode stored for user {user_id} ({salient_episode.get('eventType')}): '{event_summary[:50]}...'"
                         )
+            if not is_salient:
+                telemetry.increment("episodes_skipped")
 
+            telemetry.record_latency(
+                "memory_consolidation_total_ms",
+                (time.perf_counter() - total_start) * 1000.0,
+                session_id=session_id,
+                extra={"salient": is_salient},
+            )
             return result
 
         except Exception as e:
+            telemetry.increment("memory_consolidation_errors")
             logger.error(
                 f"[MemoryService] Error consolidating memory for session {session_id}: {e}",
                 exc_info=True,

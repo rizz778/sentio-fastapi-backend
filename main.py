@@ -16,12 +16,15 @@ from core.handlers import (
 )
 from core.json import custom_jsonable_encoder
 from core.logging import setup_logging
+from core.otel import init_otel, shutdown_otel
+from core.telemetry import telemetry
 from grpc_server import start_grpc_server, stop_grpc_server
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+    init_otel(app)
 
     # Start SentioLiveGateway gRPC server
     try:
@@ -31,8 +34,9 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Graceful shutdown of gRPC server
+    # Graceful shutdown of gRPC server and OpenTelemetry providers
     await stop_grpc_server(grace=3.0)
+    shutdown_otel()
 
 
 class CustomJSONResponse(JSONResponse):
@@ -84,6 +88,21 @@ async def health_check():
         "service": "sentio-ai-engine",
         "grpc_port": settings.GRPC_PORT,
     }
+
+
+@app.get("/metrics", tags=["Observability"])
+async def get_metrics():
+    """Returns rolling P50/P95 stage latencies, token consumption, and counters."""
+    return telemetry.snapshot()
+
+
+@app.post("/metrics/reset", tags=["Observability"])
+async def reset_metrics():
+    """Resets rolling telemetry metrics (only permitted when DEBUG=True)."""
+    if not settings.DEBUG:
+        return JSONResponse(status_code=403, content={"detail": "Disabled outside DEBUG mode"})
+    telemetry.reset()
+    return {"status": "reset"}
 
 
 @app.get("/", tags=["Root"])

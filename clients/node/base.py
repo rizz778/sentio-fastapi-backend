@@ -11,6 +11,7 @@ import logging
 from typing import Any, Dict, List, Optional
 import httpx
 from core.config import settings
+from core.otel import inject_trace_headers
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ class BaseNodeClient:
         Executes a resilient HTTP request across candidate URLs with retry.
         """
         candidate_urls = self._get_candidate_urls(path)
+        request_headers = inject_trace_headers(dict(headers or {}))
         last_error = None
 
         for url in candidate_urls:
@@ -76,7 +78,7 @@ class BaseNodeClient:
                         response = await client.request(
                             method=method,
                             url=url,
-                            headers=headers,
+                            headers=request_headers,
                             json=json,
                             params=params,
                         )
