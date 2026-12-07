@@ -347,6 +347,18 @@ class GeminiLiveSession:
         and dispatches them as structured events via self.on_event().
         """
         accumulated_text = ""
+        accumulated_user_text = ""
+
+        async def flush_user_transcript() -> None:
+            nonlocal accumulated_user_text
+            final_user_text = accumulated_user_text.strip()
+            accumulated_user_text = ""
+            if final_user_text:
+                await self.on_event({
+                    "type": "user_transcript",
+                    "text": final_user_text,
+                    "is_final": True,
+                })
         try:
             while not self._closed and self._session:
                 async for response in self._session.receive():
@@ -483,20 +495,27 @@ class GeminiLiveSession:
                             })
 
                         # Input transcription (user speech-to-text)
+                        # Buffer streaming chunks and emit is_final=True once per completed user turn
                         input_transcription = getattr(
                             server_content, "input_transcription", None
                         )
-                        if input_transcription and input_transcription.text:
-                            self._pending_turn_started_at = time.perf_counter()
-                            await self.on_event({
-                                "type": "user_transcript",
-                                "text": input_transcription.text,
-                                "is_final": True,
-                            })
+                        if input_transcription:
+                            if input_transcription.text:
+                                self._pending_turn_started_at = time.perf_counter()
+                                accumulated_user_text += input_transcription.text
+                                if not getattr(input_transcription, "finished", False):
+                                    await self.on_event({
+                                        "type": "user_transcript",
+                                        "text": accumulated_user_text,
+                                        "is_final": False,
+                                    })
+                            if getattr(input_transcription, "finished", False):
+                                await flush_user_transcript()
 
                         # Generation complete (text generation finished; audio stream may still be playing)
-                        # Finalize model transcript immediately so quick reloads persist the AI response
+                        # Flush any unfinalized user transcript before finalizing model transcript
                         if getattr(server_content, "generation_complete", False):
+                            await flush_user_transcript()
                             if accumulated_text and accumulated_text.strip():
                                 final_model_text = accumulated_text.strip()
                                 accumulated_text = ""
@@ -518,6 +537,7 @@ class GeminiLiveSession:
 
                         # Turn complete
                         if getattr(server_content, "turn_complete", False):
+                            await flush_user_transcript()
                             # Fallback: if not already finalized on generation_complete, finalize now
                             if accumulated_text and accumulated_text.strip():
                                 final_model_text = accumulated_text.strip()
@@ -555,6 +575,10 @@ class GeminiLiveSession:
 
         except asyncio.CancelledError:
             logger.info(f"[GeminiLive] Listener cancelled for session {self.session_id}")
+            try:
+                await flush_user_transcript()
+            except Exception as flush_err:
+                logger.warning(f"[GeminiLive] Error flushing user text on cancel: {flush_err}")
             # Flush any unpersisted model text so disconnecting/reloading never loses the turn
             if accumulated_text and accumulated_text.strip():
                 try:
@@ -590,6 +614,10 @@ class GeminiLiveSession:
                     f"[GeminiLive] Listener error for session {self.session_id}: {e}",
                     exc_info=True,
                 )
+                try:
+                    await flush_user_transcript()
+                except Exception as flush_err:
+                    logger.warning(f"[GeminiLive] Error flushing user text on error: {flush_err}")
                 if accumulated_text and accumulated_text.strip():
                     try:
                         await self.on_event({

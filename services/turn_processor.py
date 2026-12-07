@@ -105,6 +105,7 @@ class TurnProcessor:
         text: str,
         user_id: Optional[str] = None,
         auth_token: Optional[str] = None,
+        user_text: Optional[str] = None,
     ) -> None:
         """
         Processes a completed model turn (persists to Redis sliding window and Node backend).
@@ -134,13 +135,14 @@ class TurnProcessor:
                 timestamp=model_iso_timestamp,
             )
 
-            # Find the most recent user turn from sliding window to pair for summarization
-            recent_msgs = await redis_service.get_recent_messages(session_id, count=4)
-            last_user_text = ""
-            for msg in reversed(recent_msgs):
-                if isinstance(msg, dict) and msg.get("sender") == "user":
-                    last_user_text = msg.get("text", "")
-                    break
+            # Find the most recent user turn from sliding window (or use passed fallback if still scoring)
+            last_user_text = (user_text or "").strip()
+            if not last_user_text:
+                recent_msgs = await redis_service.get_recent_messages(session_id, count=4)
+                for msg in reversed(recent_msgs):
+                    if isinstance(msg, dict) and msg.get("sender") == "user":
+                        last_user_text = msg.get("text", "")
+                        break
 
             # Trigger asynchronous consolidated memory consolidation (session summary + episodic memory gatekeeper)
             if last_user_text or text:
@@ -195,6 +197,7 @@ class TurnProcessor:
         text: str,
         user_id: Optional[str] = None,
         auth_token: Optional[str] = None,
+        user_text: Optional[str] = None,
     ) -> asyncio.Task:
         """Schedules model turn processing as an asynchronous non-blocking task."""
         return asyncio.create_task(
@@ -203,6 +206,7 @@ class TurnProcessor:
                 text=text,
                 user_id=user_id,
                 auth_token=auth_token,
+                user_text=user_text,
             )
         )
 

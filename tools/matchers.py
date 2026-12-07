@@ -17,33 +17,43 @@ async def handle_recall_past_memories(
     context: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Retrieves relevant past episodic memories using vector search.
-    Invokes memory_service to compute query embeddings.
+    Retrieves relevant past episodic memories using query rewriting + hybrid
+    vector/metadata search (date range, event type, person, resolution status).
     """
     user_id = context.get("user_id")
     auth_token = context.get("auth_token")
     query = (args.get("query") or "").strip()
+    start_date = (args.get("start_date") or "").strip() or None
+    end_date = (args.get("end_date") or "").strip() or None
+    event_type = (args.get("event_type") or "").strip() or None
+    person = (args.get("person") or "").strip() or None
+    status = (args.get("status") or "").strip() or None
     limit = int(args.get("limit", 3))
 
     if not user_id:
         return {"error": "User identity not found in execution context"}
-    if not query:
-        return {"error": "Search query is required"}
+    if not any([query, start_date, end_date, event_type, person, status]):
+        return {"error": "At least one search query or metadata filter (date, person, event_type, status) is required"}
 
     try:
         from services.memory_service import memory_service
 
         matches = await memory_service.query_episodes(
             user_id=user_id,
-            query_text=query,
+            query_text=query or None,
             limit=limit,
             auth_token=auth_token,
+            start_date=start_date,
+            end_date=end_date,
+            event_type=event_type,
+            person=person,
+            status=status,
         )
 
         if not matches:
             return {
                 "count": 0,
-                "message": f"No past memories found matching topic '{query}'.",
+                "message": "No past memories found matching the requested topic or filters.",
                 "memories": [],
             }
 
@@ -51,6 +61,7 @@ async def handle_recall_past_memories(
         for ep in matches:
             formatted_memories.append({
                 "id": str(ep.get("_id", "")),
+                "sessionId": str(ep.get("session") or ""),
                 "summary": ep.get("eventSummary", ""),
                 "eventType": ep.get("eventType", "general"),
                 "emotions": ep.get("dominantEmotions", []),
@@ -59,6 +70,7 @@ async def handle_recall_past_memories(
                 "status": ep.get("resolutionStatus", "unresolved"),
                 "people": ep.get("peopleMentioned", []),
                 "timestamp": ep.get("timestamp"),
+                "score": ep.get("score"),
             })
 
         return {

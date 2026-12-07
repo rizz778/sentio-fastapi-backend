@@ -40,6 +40,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
         gemini_session: Optional[GeminiLiveSession] = None
         session_initialized = False
         last_persisted_model_turn: Optional[str] = None
+        last_user_text: str = ""
         parent_trace_ctx = extract_grpc_trace_context(context)
 
         async def on_distress_ready(distress_score: float, emotion: str, timestamp_ms: int) -> None:
@@ -55,7 +56,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
 
         async def handle_gemini_event(event: Dict[str, Any]) -> None:
             """Translates Gemini Live events to protobuf ServerEvents and dispatches them."""
-            nonlocal last_persisted_model_turn
+            nonlocal last_persisted_model_turn, last_user_text
             event_type = event.get("type")
 
             if event_type == "audio_chunk":
@@ -69,7 +70,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
 
             elif event_type == "user_transcript":
                 text = event.get("text", "")
-                is_final = event.get("is_final", True)
+                is_final = event.get("is_final", False)
                 transcript_event = pb2.ServerEvent(
                     transcript=pb2.Transcript(
                         speaker=pb2.Transcript.USER,
@@ -80,18 +81,18 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                 )
                 await outbound_queue.put(transcript_event)
 
-                # Reset model persistence deduplication for the new turn
-                last_persisted_model_turn = None
-
-                # On final user transcript, trigger non-blocking turn processing & distress evaluation
-                if is_final and text.strip() and session_id and user_id:
-                    turn_processor.launch_user_turn(
-                        session_id=session_id,
-                        user_id=user_id,
-                        text=text,
-                        on_distress_ready=on_distress_ready,
-                        auth_token=auth_token,
-                    )
+                # Only finalize turn state & launch sidecar processing once per completed user turn
+                if is_final and text.strip():
+                    last_persisted_model_turn = None
+                    last_user_text = text.strip()
+                    if session_id and user_id:
+                        turn_processor.launch_user_turn(
+                            session_id=session_id,
+                            user_id=user_id,
+                            text=last_user_text,
+                            on_distress_ready=on_distress_ready,
+                            auth_token=auth_token,
+                        )
 
             elif event_type == "model_transcript":
                 text = event.get("text", "")
@@ -119,6 +120,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                             text=clean_text,
                             user_id=user_id,
                             auth_token=auth_token,
+                            user_text=last_user_text,
                         )
 
             elif event_type == "turn_complete":
@@ -147,6 +149,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                             text=interrupted_text,
                             user_id=user_id,
                             auth_token=auth_token,
+                            user_text=last_user_text,
                         )
 
                 stop_event = pb2.ServerEvent(
@@ -167,14 +170,14 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                 err_event = pb2.ServerEvent(
                     error=pb2.GatewayError(
                         code=pb2.GatewayError.INTERNAL_ERROR,
-                        message=event.get("message", "Gemini Live error"),
+                        message=event.get("message", "AI service error"),
                         recoverable=True,
                     )
                 )
                 await outbound_queue.put(err_event)
 
         async def inbound_reader():
-            nonlocal session_id, user_id, auth_token, gemini_session, session_initialized
+            nonlocal session_id, user_id, auth_token, gemini_session, session_initialized, last_persisted_model_turn, last_user_text
             try:
                 async for client_event in request_iterator:
                     payload_field = client_event.WhichOneof("payload")
@@ -366,6 +369,7 @@ class SentioLiveGatewayServicer(pb2_grpc.SentioLiveGatewayServicer):
                             )
                             # Reset model persistence deduplication for the new turn
                             last_persisted_model_turn = None
+                            last_user_text = user_text
 
                             # 1. Forward typed text turn into Gemini Live session
                             if gemini_session:

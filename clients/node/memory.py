@@ -75,17 +75,36 @@ class MemoryClient(BaseNodeClient):
     async def search_episodes(
         self,
         user_id: str,
-        query_vector: List[float],
+        query_vector: Optional[List[float]] = None,
         limit: int = 3,
         auth_token: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        event_type: Optional[str] = None,
+        person: Optional[str] = None,
+        status: Optional[str] = None,
+        min_score: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        """Searches episodic memories via Atlas $vectorSearch (with cosine fallback)."""
+        """Searches episodic memories via hybrid Atlas $vectorSearch + metadata filters."""
         headers = self._build_headers(auth_token=auth_token, user_id=user_id)
-        payload = {
+        payload: Dict[str, Any] = {
             "userId": user_id,
-            "queryVector": query_vector,
             "limit": limit,
         }
+        if query_vector:
+            payload["queryVector"] = query_vector
+        if start_date:
+            payload["startDate"] = start_date
+        if end_date:
+            payload["endDate"] = end_date
+        if event_type:
+            payload["eventType"] = event_type
+        if person:
+            payload["person"] = person
+        if status and status != "all":
+            payload["status"] = status
+        if min_score is not None:
+            payload["minScore"] = min_score
 
         start = time.perf_counter()
         res = await self._request("POST", "api/episodes/search", headers=headers, json=payload, timeout=5.0)
@@ -97,6 +116,8 @@ class MemoryClient(BaseNodeClient):
                 telemetry.increment("vector_search_atlas")
             elif engine == "in_memory_fallback":
                 telemetry.increment("vector_search_fallback")
+            elif engine == "metadata_filter":
+                telemetry.increment("vector_search_metadata_only")
             matches = data.get("matches", [])
             telemetry.record_latency(
                 "vector_search_ms",

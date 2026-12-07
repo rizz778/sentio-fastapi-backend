@@ -1,4 +1,5 @@
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
  
 # Configure per deployment and verify numbers before shipping.
@@ -103,7 +104,9 @@ def format_unresolved_episodes(
         emotions = ", ".join(ep.get("dominantEmotions") or [])
         status = ep.get("resolutionStatus") or "unresolved"
         coping = ep.get("copingAttempted") or ""
-        item = f"- [{status.upper()}] {summary}"
+        ts = str(ep.get("timestamp") or "").strip()
+        date_tag = f" ({ts[:10]})" if len(ts) >= 10 else ""
+        item = f"- [{status.upper()}{date_tag}] {summary}"
         if emotions:
             item += f" (Emotions: {emotions})"
         if coping:
@@ -153,8 +156,16 @@ def build_chat_system_instruction(
     custom_instruction: Optional[str] = None,
     history_limit: int = 5,
 ) -> str:
+    now_utc = datetime.now(timezone.utc)
+    date_context = (
+        f"[Current Date & Time]\n"
+        f"Today is {now_utc.strftime('%A, %Y-%m-%d')} (UTC). "
+        f"Use this to resolve relative time references like 'yesterday', 'last week', or 'last month' "
+        f"into concrete start_date/end_date filters when calling recall_past_memories."
+    )
     parts = [
         BASE_SYSTEM_PROMPT,
+        date_context,
         format_user_profile(user_profile),
         format_conversation_summary(conversation_summary),
         format_unresolved_episodes(unresolved_episodes),

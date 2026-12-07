@@ -47,3 +47,6 @@ htmlcov/
 .idea/
 *.swp
 *.swo
+
+evals/
+tests/
