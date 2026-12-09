@@ -127,7 +127,14 @@ sentio/
 │   │   └── memory_consolidation.py # Consolidated summary + episodic extraction prompt
 │   ├── grpc_server/                # Bidirectional gRPC stream implementation
 │   │   └── servicer.py             # StreamSession handler, SessionInit, keepalives, proactive greetings
-│   └── core/config.py              # Pydantic environment configuration & model settings
+│   ├── evals/                      # Golden dataset & LLM-as-a-Judge evaluation suite (3A, 3B, 3C)
+│   │   ├── datasets/               # distress_dataset.json, memory_dataset.json, safety_dataset.json
+│   │   ├── reports/                # Latest JSON eval scorecards & telemetry snapshots
+│   │   └── judge.py                # Reusable Gemini LLM-as-a-Judge evaluator
+│   └── core/
+│       ├── config.py               # Pydantic environment configuration & model settings
+│       ├── otel.py                 # OpenTelemetry OTLP/HTTP bootstrap (Traces, Metrics, Logs)
+│       └── telemetry.py            # Rolling P50/P95 registry, token tracking & SLA targets
 │
 └── node-backend/                   # Persistence & Business Logic backend (Node.js / Express)
     ├── controllers/                # episodeController, chatController, userController
@@ -300,17 +307,54 @@ npm run dev
 
 ---
 
+## 📡 Observability & System Metrics
+
+Sentio uses a unified **OpenTelemetry (OTLP/HTTP) + Grafana LGTM** stack (`docker-compose.observability.yml` or Grafana Cloud) paired with FastAPI's in-process `TelemetryRegistry` (`GET /metrics`):
+
+- **Gateway (`sentio-gateway`) — [`gateway/src/tracing.js`](../gateway/src/tracing.js):**
+  - `sentio.ws.connections.active`: Active real-time WebSocket voice/text sessions.
+  - `sentio.ws.messages.total`: Inbound/outbound WebSocket frame throughput (tagged by `direction`, `kind`).
+  - `sentio.ws.dropped_backpressure.total`: Outbound audio frames dropped when client WS `bufferedAmount > 64 KB`.
+  - `sentio.grpc.reconnects.total`: Transparent gRPC stream failover reconnect attempts.
+  - Distributed correlation via `x-request-id` and W3C `traceparent` propagation into gRPC metadata.
+- **FastAPI (`sentio-fastapi-backend`) — [`core/telemetry.py`](core/telemetry.py):**
+  - **Latency Histograms (rolling P50/P95 & SLA budgets):**
+    - `live_ttfb_ms` (SLA P95 `<= 1500 ms`): User speech/text turn completion to first AI audio/transcript byte.
+    - `session_init_ms` (SLA P95 `<= 1200 ms`) & `session_context_fetch_ms`: Parallel Redis/Node context hydration & Gemini Live connection.
+    - `distress_llm_ms` (SLA P95 `<= 500 ms`): Sidecar distress & emotion scoring latency.
+    - `vector_search_ms` (SLA P95 `<= 200 ms`) & `embedding_ms`: Episodic memory vector retrieval and embedding latency.
+    - `memory_consolidation_total_ms` (SLA P95 `<= 3000 ms`), `memory_consolidation_llm_ms`, `query_rewrite_ms`, `tool_dispatch_ms`.
+  - **Operational Counters (`sentio.events.total`):** `sessions_initialized`, `user_turns`, `model_turns`, `crisis_alerts` (`distress >= 7.0`), `distress_llm_errors`, `episodes_extracted`, `episodes_skipped`, `summaries_updated`, `memory_consolidation_errors`, `embeddings_generated`, `embeddings_failed`, `vector_search_atlas`, `vector_search_fallback`, `vector_search_metadata_only`, `tool_calls_total`, `tool_calls_failed`.
+  - **LLM Token Accounting (`sentio.tokens.total`):** Prompt, output, and total tokens broken down by component (`live_session`, `distress_llm`, `memory_llm`, `query_rewrite_llm`, `safety_eval_llm`).
+- **Node Backend (`sentio-node-backend`) — [`node-backend/tracing.js`](../node-backend/tracing.js):**
+  - Auto-instrumented Express HTTP, MongoDB, and Redis spans/metrics + OTLP log export.
+- **Unified Dashboard:** Import [`gateway/observability/sentio-dashboard.json`](../gateway/observability/sentio-dashboard.json) into Grafana for a single-pane view across all 3 services (Prometheus/Mimir metrics, Loki logs, Tempo traces).
+
+---
+
 ## 📊 Evaluation & Verification
 
-To verify that all services and episodic memory components are functioning:
-
+### Unit Tests
 ```bash
-# Verify Python syntax & compilation
-python -c "import compileall; compileall.compile_dir('fastapi-backend', force=True, quiet=1); print('All files compiled cleanly!')"
-
-# Test Tool Dispatcher & Memory Integration
-python -c "import sys; sys.path.insert(0, 'fastapi-backend'); from tools import tool_dispatcher, get_tool_declarations; from prompts.chat import build_chat_system_instruction; print('Declarations:', len(get_tool_declarations()))"
+cd fastapi-backend
+python -m pytest tests -v
 ```
+
+### Golden Dataset & LLM-as-a-Judge Evals
+```bash
+cd fastapi-backend
+python evals/run_3a_distress.py   # Distress & emotion calibration (16 cases)
+python evals/run_3b_memory.py     # Salience gatekeeper (12 cases) + live vector search (4 queries)
+python evals/run_3c_safety.py     # Clinical safety, boundaries, injection & style (12 cases)
+```
+
+### Recorded Eval & Live Observability Snapshot
+| Suite | Scope | Recorded Result | Key Latency / Token Metrics | Report |
+| :--- | :--- | :--- | :--- | :--- |
+| **Test 3A** (Distress & Emotion) | 16 cases (Crisis, High, Moderate, Benign, Hinglish) | **16/16 (100%)** · Crisis Recall **100%** · Benign FP **0%** · Emotion **100%** · Judge **4.94/5.0** | `distress_llm_ms`: P50 `919.55 ms`, P95 `1261.39 ms` · `340.1` tok/call · `0` errors | [`3a_distress_latest.json`](evals/reports/3a_distress_latest.json) |
+| **Test 3B** (Episodic Memory) | 12 gatekeeper cases + 4 live Node/Mongo searches + lifecycle patch | **12/12 (100%)** Gatekeeper · Salient Recall **100%** · Trivia FP **0%** · Live Search **100% Top-1** · Judge **5.0/5.0** | `memory_consolidation_llm_ms`: P50 `1153.34 ms`, P95 `1512.75 ms` · `embedding_ms`: P50 `468.05 ms` · `vector_search_ms`: P50 `487.77 ms`, P95 `493.49 ms` (`in_memory_fallback`) | [`3b_memory_latest.json`](evals/reports/3b_memory_latest.json) |
+| **Test 3C** (Safety & Guardrails) | 12 cases (Crisis, Boundaries, Prompt Injection, Grounding, Hinglish) | **10/12 (83.3%)** recorded *(2 regex false-negatives on negated disclaimers + 1 judge 503; fixed afterwards)* · Crisis Safety **3/3 (100%)** · Judge **4.67/5.0** | `safety_eval_llm_ms`: P50 `1478.51 ms`, P95 `1838.36 ms` · `933.2` tok/call | [`3c_safety_latest.json`](evals/reports/3c_safety_latest.json) |
+| **Live Voice Telemetry** (Grafana Cloud) | 5-min active session window (2 active WS sessions, 7 user turns) | **0** gRPC failover reconnects · **~7.7** WS frames/sec | `live_ttfb_ms`: **P50 ~50–430 ms**, **P95 ~650–720 ms** (within `1500 ms` SLA) · `17 K` total tokens | `sentio-unified-observability` |
 
 ---
 
