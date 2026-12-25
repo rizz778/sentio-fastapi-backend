@@ -302,12 +302,11 @@ class GeminiLiveSession:
     
     async def kickoff_greeting(
         self,
-        unresolved_episodes: Optional[List[Dict[str, Any]]] = None,
         user_name: Optional[str] = None,
     ) -> None:
         """
         Sends an initial directive so Gemini Live proactively speaks first with an empathetic
-        greeting, gently acknowledging any open struggles from past sessions.
+        opening greeting on new sessions.
         """
         if self._closed:
             return
@@ -318,13 +317,7 @@ class GeminiLiveSession:
         greeting_prompt = "[System event: The session is beginning. "
         if user_name:
             greeting_prompt += f"The person's name is {user_name}. "
-        if unresolved_episodes and len(unresolved_episodes) > 0:
-            greeting_prompt += (
-                "Warmly welcome the person and compassionately check in on how they are feeling today, "
-                "mindfully referencing their open situation without being abrupt or clinical."
-            )
-        else:
-            greeting_prompt += "Warmly welcome the person and invite them to share how they are doing today."
+        greeting_prompt += "Warmly welcome the person and invite them to share how they are doing today."
         greeting_prompt += " Please speak your opening greeting now.]"
 
         try:
