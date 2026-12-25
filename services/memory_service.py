@@ -297,79 +297,7 @@ class MemoryService:
             )
             return {"updatedSummary": "", "salientEpisode": None}
 
-    # ── Query Rewriting & Retrieval Operations ─────────────────────────────────
-
-    def rewrite_memory_query_sync(
-        self,
-        raw_query: str,
-        person: Optional[str] = None,
-        event_type: Optional[str] = None,
-    ) -> str:
-        """
-        Rewrites a vague, conversational, or Hinglish recall query into concise third-person
-        clinical English matching how `eventSummary` documents are embedded.
-        Falls back cleanly to `raw_query` on error so retrieval never fails.
-        """
-        cleaned_raw = (raw_query or "").strip()
-        if not cleaned_raw:
-            return ""
-
-        client = self._get_client()
-        if not client:
-            return cleaned_raw
-
-        hints = []
-        if person:
-            hints.append(f"person={person}")
-        if event_type:
-            hints.append(f"eventType={event_type}")
-        hint_str = f" ({', '.join(hints)})" if hints else ""
-
-        prompt = (
-            "Rewrite this conversational memory lookup into one concise, factual, third-person "
-            "English phrase (max 25 words) matching clinical episodic memory summaries "
-            "(e.g. 'User had a heated confrontation with manager Marcus over deadlines'). "
-            "Preserve any names, emotions, and specific events; remove filler or time words like 'do you remember' or 'last month'. "
-            "Respond with ONLY the rewritten query text.\n\n"
-            f"Query{hint_str}: {cleaned_raw}"
-        )
-
-        start = time.perf_counter()
-        try:
-            response = client.models.generate_content(
-                model=settings.GEMINI_TEXT_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(max_output_tokens=60, temperature=0.0),
-            )
-            elapsed_ms = (time.perf_counter() - start) * 1000.0
-            token_stats = telemetry.extract_usage_tokens(response)
-            telemetry.record_latency("query_rewrite_ms", elapsed_ms)
-            telemetry.record_tokens("query_rewrite_llm", **token_stats)
-
-            rewritten = (getattr(response, "text", None) or "").strip().strip('"').strip("'")
-            if not rewritten and response.candidates and response.candidates[0].content:
-                rewritten = "".join(
-                    p.text for p in response.candidates[0].content.parts if getattr(p, "text", None)
-                ).strip().strip('"').strip("'")
-
-            if rewritten:
-                logger.info(f"[MemoryService] Query rewritten: '{cleaned_raw}' -> '{rewritten}'")
-                return rewritten
-        except Exception as e:
-            telemetry.increment("query_rewrite_errors")
-            logger.warning(f"[MemoryService] Query rewrite failed, using raw query: {e}")
-
-        return cleaned_raw
-
-    async def rewrite_memory_query_async(
-        self,
-        raw_query: str,
-        person: Optional[str] = None,
-        event_type: Optional[str] = None,
-    ) -> str:
-        return await asyncio.to_thread(
-            self.rewrite_memory_query_sync, raw_query, person, event_type
-        )
+    # ── Retrieval Operations ────────────────────────────────────────────────────
 
     async def query_episodes(
         self,
@@ -383,12 +311,11 @@ class MemoryService:
         person: Optional[str] = None,
         status: Optional[str] = None,
         min_score: float = 0.45,
-        rewrite_query: bool = True,
     ) -> List[Dict[str, Any]]:
         """
-        Rewrites & embeds a text query (when provided) and executes hybrid vector + metadata
-        similarity search across user episodes. Supports pure metadata/date queries when
-        query_text is omitted.
+        Embeds the model-supplied semantic query (when provided) and executes hybrid
+        vector + metadata similarity search across user episodes. Supports pure
+        metadata/date queries when query_text is omitted.
         """
         has_filters = any([start_date, end_date, event_type, person, status])
         if not user_id or (not query_text and not has_filters):
@@ -396,14 +323,7 @@ class MemoryService:
 
         query_vector: Optional[List[float]] = None
         if query_text and query_text.strip():
-            effective_query = (
-                await self.rewrite_memory_query_async(
-                    query_text, person=person, event_type=event_type
-                )
-                if rewrite_query
-                else query_text.strip()
-            )
-            query_vector = await self.embed_text_async(effective_query)
+            query_vector = await self.embed_text_async(query_text.strip())
             if not query_vector and not has_filters:
                 logger.warning("[MemoryService] Could not generate embedding for search query.")
                 return []

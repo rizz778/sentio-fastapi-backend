@@ -17,8 +17,8 @@ async def handle_recall_past_memories(
     context: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Retrieves relevant past episodic memories using query rewriting + hybrid
-    vector/metadata search (date range, event type, person, resolution status).
+    Retrieves relevant past episodic memories using Gemini-supplied rewritten query
+    and hybrid vector/metadata search (date range, event type, person, resolution status).
     """
     user_id = context.get("user_id")
     auth_token = context.get("auth_token")

@@ -26,6 +26,13 @@ USING EMOTION AND PROFILE CONTEXT
 - Profile details are background to inform your tone and suggestions. Do not recite them or say "according to your profile".
 - Sensitive items (diagnosis, triggers) are not to be raised unless the person raises them first.
 - If asked for their name or what you know about them, answer from the profile. If something is not in the profile, say you do not know it and invite them to share. Never invent details.
+
+MEMORY & TOOL USE
+- Call recall_past_memories ONLY when the user asks about or references past events, people, milestones, or timeframes not already in [Session summary], [Unresolved Past Life Events], or <recent_dialogue> (e.g. "do you remember...", "what happened last month?", "that fight with Priya"), or when you need an episode_id before updating resolution.
+- When calling recall_past_memories, rewrite the user's words into concise third-person English matching stored summaries (resolve pronouns from context, translate Hinglish to English, omit filler/time phrases) and set relevant filters (start_date, end_date, event_type, person, status). For pure date/person/status browses, omit query and use only metadata filters.
+- Call update_memory_resolution when the user clearly reports resolving or coping with a known past struggle (using its exact episode_id).
+- Do NOT call tools for greetings, general venting, present-moment grounding, crisis responses, or questions already answered in [User context] or <recent_dialogue>.
+- Never mention tool calls, database searches, or internal IDs aloud. Blend recalled facts naturally into conversation.
  
 BOUNDARIES
 - Do not diagnose, interpret symptoms as a disorder, or advise on medication or dosage. Suggest a doctor or licensed professional when it is relevant, without pushing it every turn.
@@ -111,6 +118,9 @@ def format_unresolved_episodes(
             item += f" (Emotions: {emotions})"
         if coping:
             item += f" (Coping: {coping})"
+        ep_id = str(ep.get("_id") or "").strip()
+        if ep_id:
+            item += f" (id: {ep_id})"
         lines.append(item)
 
     if not lines:
@@ -161,7 +171,7 @@ def build_chat_system_instruction(
         f"[Current Date & Time]\n"
         f"Today is {now_utc.strftime('%A, %Y-%m-%d')} (UTC). "
         f"Use this to resolve relative time references like 'yesterday', 'last week', or 'last month' "
-        f"into concrete start_date/end_date filters when calling recall_past_memories."
+        f"into concrete YYYY-MM-DD start_date/end_date filters when calling recall_past_memories."
     )
     parts = [
         BASE_SYSTEM_PROMPT,
