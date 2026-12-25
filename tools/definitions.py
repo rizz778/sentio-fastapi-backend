@@ -83,39 +83,8 @@ RECALL_PAST_MEMORIES_DEF: Dict[str, Any] = {
     },
 }
 
-UPDATE_MEMORY_RESOLUTION_DEF: Dict[str, Any] = {
-    "name": "update_memory_resolution",
-    "description": (
-        "Update the resolutionStatus and copingAttempted of an existing episodic memory when the user reports "
-        "that an unresolved or ongoing struggle improved, was handled, or is resolved. "
-        "Requires the exact episode_id from [Unresolved Past Life Events] or from a recall_past_memories response; "
-        "if the episode_id is not already known, call recall_past_memories first."
-    ),
-    "parameters": {
-        "type": "OBJECT",
-        "properties": {
-            "episode_id": {
-                "type": "STRING",
-                "description": "Exact MongoDB ID of the episodic memory (e.g. from '(id: ...)' or recall_past_memories).",
-            },
-            "resolution_status": {
-                "type": "STRING",
-                "enum": ["unresolved", "ongoing", "resolved"],
-                "description": "Updated resolutionStatus of the memory.",
-            },
-            "coping_attempted": {
-                "type": "STRING",
-                "description": "Coping strategy or concrete action the user used to manage or resolve it.",
-            },
-        },
-        "required": ["episode_id", "resolution_status"],
-    },
-}
-
-
 def get_tool_declarations() -> List[Dict[str, Any]]:
-    """Returns all available tool declarations for the Gemini Live agent."""
+    """Returns all available read-only tool declarations for the Gemini Live agent."""
     return [
         RECALL_PAST_MEMORIES_DEF,
-        UPDATE_MEMORY_RESOLUTION_DEF,
     ]

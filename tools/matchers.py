@@ -7,7 +7,6 @@ mapping tool names to their corresponding executable functions.
 
 import logging
 from typing import Any, Callable, Coroutine, Dict, Optional
-from clients.node.memory import memory_client
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +75,12 @@ async def handle_recall_past_memories(
                 "score": ep.get("score"),
             })
 
+        session_id = context.get("session_id")
+        if session_id and formatted_memories:
+            from services.redis_service import redis_service
+
+            await redis_service.cache_recalled_episodes(session_id, formatted_memories)
+
         return {
             "count": len(formatted_memories),
             "memories": formatted_memories,
@@ -85,49 +90,9 @@ async def handle_recall_past_memories(
         return {"error": f"Failed to retrieve past memories: {str(e)}"}
 
 
-async def handle_update_memory_resolution(
-    args: Dict[str, Any],
-    context: Dict[str, Any],
-) -> Dict[str, Any]:
-    """
-    Updates an episodic memory's resolution status and coping strategy.
-    """
-    user_id = context.get("user_id")
-    auth_token = context.get("auth_token")
-    episode_id = (args.get("episode_id") or "").strip()
-    resolution_status = (args.get("resolution_status") or "resolved").strip()
-    coping_attempted = args.get("coping_attempted")
-
-    if not user_id:
-        return {"error": "User identity not found in execution context"}
-    if not episode_id:
-        return {"error": "episode_id is required"}
-
-    try:
-        updated = await memory_client.patch_episode(
-            user_id=user_id,
-            episode_id=episode_id,
-            resolution_status=resolution_status,
-            coping_attempted=coping_attempted,
-            auth_token=auth_token,
-        )
-
-        if updated:
-            return {
-                "success": True,
-                "message": f"Episode '{episode_id}' status marked as {resolution_status}.",
-                "episode": updated,
-            }
-        return {"error": f"Could not find or update episode '{episode_id}'"}
-    except Exception as e:
-        logger.error(f"[ToolMatcher] update_memory_resolution failed: {e}", exc_info=True)
-        return {"error": f"Failed to update memory resolution: {str(e)}"}
-
-
 # Tool matcher: maps tool name to actual executable function
 TOOL_MATCHER: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], Coroutine[Any, Any, Dict[str, Any]]]] = {
     "recall_past_memories": handle_recall_past_memories,
-    "update_memory_resolution": handle_update_memory_resolution,
 }
 
 

@@ -129,19 +129,21 @@ class MemoryService:
         user_text: str,
         model_text: str,
         recent_context: Optional[List[Dict[str, Any]]] = None,
+        candidate_episodes: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Executes single LLM call for both rolling summary and episodic gatekeeper.
+        Executes single LLM call for rolling summary, episodic gatekeeper, and existing-episode updates.
         """
         client = self._get_client()
         if not client:
-            return {"updatedSummary": existing_summary, "salientEpisode": None}
+            return {"updatedSummary": existing_summary, "salientEpisode": None, "episodeUpdates": []}
 
         prompt = build_memory_consolidation_prompt(
             existing_summary=existing_summary,
             user_text=user_text,
             model_text=model_text,
             recent_context=recent_context,
+            candidate_episodes=candidate_episodes,
         )
         start = time.perf_counter()
 
@@ -175,6 +177,7 @@ class MemoryService:
             try:
                 data = json.loads(cleaned)
                 if isinstance(data, dict):
+                    data.setdefault("episodeUpdates", [])
                     return data
             except Exception as json_err:
                 logger.warning(
@@ -185,12 +188,119 @@ class MemoryService:
             return {
                 "updatedSummary": cleaned if len(cleaned) < 1000 else existing_summary,
                 "salientEpisode": None,
+                "episodeUpdates": [],
             }
 
         except Exception as e:
             telemetry.increment("memory_consolidation_errors")
             logger.error(f"[MemoryService] Memory consolidation call failed: {e}", exc_info=True)
-            return {"updatedSummary": existing_summary, "salientEpisode": None}
+            return {"updatedSummary": existing_summary, "salientEpisode": None, "episodeUpdates": []}
+
+    async def _collect_candidate_episodes(
+        self,
+        session_id: str,
+        user_id: Optional[str],
+        auth_token: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Combines session-recalled episodes and open (unresolved/ongoing) episodes, deduplicated by ID."""
+        recalled_task = asyncio.create_task(redis_service.get_recalled_episodes(session_id))
+        open_task = (
+            asyncio.create_task(
+                memory_client.fetch_user_episodes(
+                    user_id=user_id, status="open", limit=6, auth_token=auth_token
+                )
+            )
+            if user_id
+            else None
+        )
+        recalled = await recalled_task
+        open_eps = await open_task if open_task else []
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for ep in open_eps + recalled:
+            ep_id = str(ep.get("_id") or ep.get("id") or "").strip()
+            if ep_id:
+                by_id[ep_id] = ep
+        return list(by_id.values())[:10]
+
+    async def _apply_episode_updates(
+        self,
+        updates: Any,
+        *,
+        user_id: Optional[str],
+        session_id: str,
+        candidate_episodes: List[Dict[str, Any]],
+        auth_token: Optional[str],
+    ) -> int:
+        """Applies async episode status/coping/summary updates (with lookupQuery fallback and re-embedding)."""
+        if not user_id or not isinstance(updates, list) or not updates:
+            return 0
+
+        candidate_ids = {
+            str(ep.get("_id") or ep.get("id") or "").strip()
+            for ep in candidate_episodes
+            if ep.get("_id") or ep.get("id")
+        }
+        updated_count = 0
+
+        for upd in updates[:3]:
+            if not isinstance(upd, dict):
+                continue
+            target_id = str(upd.get("episodeId") or "").strip() or None
+            if target_id and target_id not in candidate_ids:
+                # Ignore unrecognized IDs unless lookupQuery can verify
+                target_id = None
+
+            if not target_id:
+                lookup_query = (upd.get("lookupQuery") or "").strip()
+                person = (upd.get("person") or "").strip() or None
+                if not lookup_query:
+                    continue
+                matches = await self.query_episodes(
+                    user_id=user_id,
+                    query_text=lookup_query,
+                    person=person,
+                    limit=1,
+                    auth_token=auth_token,
+                    min_score=0.68,
+                )
+                if matches:
+                    target_id = str(matches[0].get("_id") or "").strip() or None
+            if not target_id:
+                continue
+
+            res_status = (upd.get("resolutionStatus") or "").strip() or None
+            if res_status not in (None, "unresolved", "ongoing", "resolved"):
+                res_status = None
+            coping = upd.get("copingAttempted")
+            if coping is not None:
+                coping = str(coping).strip()
+
+            new_summary = (upd.get("updatedEventSummary") or "").strip() or None
+            new_embedding: Optional[List[float]] = None
+            if new_summary:
+                vec = await self.embed_text_async(new_summary)
+                if vec:
+                    new_embedding = vec
+
+            patched = await memory_client.patch_episode(
+                user_id=user_id,
+                episode_id=target_id,
+                resolution_status=res_status,
+                coping_attempted=coping,
+                event_summary=new_summary,
+                embedding=new_embedding,
+                auth_token=auth_token,
+            )
+            if patched:
+                updated_count += 1
+                telemetry.increment("episodes_updated")
+                await redis_service.cache_recalled_episodes(session_id, [patched])
+                logger.info(
+                    f"[MemoryService] 🔄 Async-updated episode {target_id} -> status={patched.get('resolutionStatus')}"
+                )
+
+        return updated_count
 
     async def consolidate_memory_async(
         self,
@@ -202,11 +312,11 @@ class MemoryService:
     ) -> Dict[str, Any]:
         """
         Consolidates long-term memory after a model response turn:
-        1. Fetches current session summary from Redis (or MongoDB fallback).
-        2. Retrieves recent conversation window.
-        3. Executes consolidated LLM call in a background thread.
-        4. Writes updated rolling summary to Redis and persists back to MongoDB.
-        5. If salient episode detected, computes vector embedding and creates episode record.
+        1. Fetches current session summary, recent turns, and candidate (open + recalled) episodes.
+        2. Executes single-pass consolidated LLM call in a background thread.
+        3. Writes updated rolling summary to Redis and MongoDB.
+        4. Applies async updates to existing episodes (including lookup + re-embedding if summary changed).
+        5. If a new salient episode was detected, computes vector embedding and creates episode record.
         """
         total_start = time.perf_counter()
         try:
@@ -221,8 +331,11 @@ class MemoryService:
 
             existing_summary = (existing_summary or "").strip()
 
-            # 2. Fetch recent conversation messages for context
-            recent_context = await redis_service.get_recent_messages(session_id, count=6)
+            # 2. Fetch recent conversation messages + candidate existing episodes in parallel
+            recent_context, candidate_episodes = await asyncio.gather(
+                redis_service.get_recent_messages(session_id, count=6),
+                self._collect_candidate_episodes(session_id, user_id, auth_token),
+            )
 
             # 3. Call LLM for consolidated evaluation
             result = await asyncio.to_thread(
@@ -231,14 +344,13 @@ class MemoryService:
                 user_text,
                 model_text,
                 recent_context,
+                candidate_episodes,
             )
 
             # 4. Handle updated rolling summary
             updated_summary = (result.get("updatedSummary") or "").strip()
             if updated_summary and updated_summary != existing_summary:
-                # Cache write-back: update Redis first
                 await redis_service.set_session_summary(session_id, updated_summary)
-                # Persist to MongoDB
                 await session_client.patch_session_summary(
                     session_id=session_id,
                     summary=updated_summary,
@@ -250,7 +362,16 @@ class MemoryService:
                     f"[MemoryService] Session summary updated for session {session_id} (~{len(updated_summary.split())} words)"
                 )
 
-            # 5. Handle salient episodic memory
+            # 5. Apply async updates to existing episodes
+            updates_applied = await self._apply_episode_updates(
+                result.get("episodeUpdates"),
+                user_id=user_id,
+                session_id=session_id,
+                candidate_episodes=candidate_episodes,
+                auth_token=auth_token,
+            )
+
+            # 6. Handle new salient episodic memory
             salient_episode = result.get("salientEpisode")
             is_salient = False
             if (
@@ -261,12 +382,10 @@ class MemoryService:
                 event_summary = (salient_episode.get("eventSummary") or "").strip()
                 if event_summary:
                     is_salient = True
-                    # Generate 768-dim vector embedding of the event summary
                     embedding = await self.embed_text_async(event_summary)
                     if embedding:
                         salient_episode["embedding"] = embedding
 
-                    # Persist structured episode to MongoDB via MemoryClient
                     created_ep = await memory_client.create_episode(
                         user_id=user_id,
                         session_id=session_id,
@@ -285,7 +404,7 @@ class MemoryService:
                 "memory_consolidation_total_ms",
                 (time.perf_counter() - total_start) * 1000.0,
                 session_id=session_id,
-                extra={"salient": is_salient},
+                extra={"salient": is_salient, "updated": updates_applied},
             )
             return result
 
@@ -295,7 +414,7 @@ class MemoryService:
                 f"[MemoryService] Error consolidating memory for session {session_id}: {e}",
                 exc_info=True,
             )
-            return {"updatedSummary": "", "salientEpisode": None}
+            return {"updatedSummary": "", "salientEpisode": None, "episodeUpdates": []}
 
     # ── Retrieval Operations ────────────────────────────────────────────────────
 

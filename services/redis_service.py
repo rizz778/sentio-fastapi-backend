@@ -232,6 +232,56 @@ class RedisService:
                 logger.warning(f"[RedisService] Failed to delete resume handle: {e}")
         self._fallback_memory.pop(key, None)
 
+    # ── Session Recalled Episodes Cache ────────────────────────────────────────
+
+    async def cache_recalled_episodes(
+        self,
+        session_id: str,
+        episodes: List[Dict[str, Any]],
+        max_items: int = 10,
+        ttl_seconds: int = 86400,
+    ) -> None:
+        """Caches episodes recalled via recall_past_memories during this session for async updates."""
+        if not session_id or not episodes:
+            return
+        existing = await self.get_recalled_episodes(session_id)
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for ep in existing + episodes:
+            ep_id = str(ep.get("_id") or ep.get("id") or "").strip()
+            if ep_id:
+                by_id[ep_id] = {
+                    "_id": ep_id,
+                    "eventType": ep.get("eventType", "general"),
+                    "eventSummary": ep.get("eventSummary") or ep.get("summary", ""),
+                    "resolutionStatus": ep.get("resolutionStatus") or ep.get("status", "unresolved"),
+                    "copingAttempted": ep.get("copingAttempted") or ep.get("coping", ""),
+                }
+        merged = list(by_id.values())[-max_items:]
+        key = f"sentio:session:{session_id}:recalled_episodes"
+        client = await self.get_client()
+        if client:
+            try:
+                await client.set(key, json.dumps(merged), ex=ttl_seconds)
+                return
+            except Exception as e:
+                logger.warning(f"[RedisService] Failed to cache recalled episodes: {e}")
+        self._fallback_memory[key] = merged
+
+    async def get_recalled_episodes(self, session_id: str) -> List[Dict[str, Any]]:
+        """Returns episodes recalled via recall_past_memories during this session."""
+        if not session_id:
+            return []
+        key = f"sentio:session:{session_id}:recalled_episodes"
+        client = await self.get_client()
+        if client:
+            try:
+                raw = await client.get(key)
+                if raw:
+                    return json.loads(raw)
+            except Exception as e:
+                logger.warning(f"[RedisService] Failed to get recalled episodes: {e}")
+        return list(self._fallback_memory.get(key, []))
+
     async def close(self) -> None:
         if self._client:
             await self._client.close()

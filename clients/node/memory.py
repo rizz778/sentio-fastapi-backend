@@ -138,15 +138,21 @@ class MemoryClient(BaseNodeClient):
         episode_id: str,
         resolution_status: Optional[str] = None,
         coping_attempted: Optional[str] = None,
+        event_summary: Optional[str] = None,
+        embedding: Optional[List[float]] = None,
         auth_token: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Updates an episode's therapeutic status (resolutionStatus, copingAttempted)."""
+        """Updates an episode's status, coping strategy, summary, and optional re-computed embedding."""
         headers = self._build_headers(auth_token=auth_token, user_id=user_id)
-        payload = {}
+        payload: Dict[str, Any] = {}
         if resolution_status:
             payload["resolutionStatus"] = resolution_status
         if coping_attempted is not None:
             payload["copingAttempted"] = coping_attempted
+        if event_summary and event_summary.strip():
+            payload["eventSummary"] = event_summary.strip()
+        if embedding:
+            payload["embedding"] = embedding
 
         if not payload:
             return None
