@@ -38,28 +38,35 @@ RECALL_PAST_MEMORIES_DEF: Dict[str, Any] = {
             "start_date": {
                 "type": "STRING",
                 "description": (
-                    "Optional inclusive UTC start date (YYYY-MM-DD). Compute from [Current Date & Time] for relative ranges "
-                    "(e.g. 'yesterday', 'last week', 'last month', 'earlier this week')."
+                    "Optional inclusive UTC start date (YYYY-MM-DD). ONLY set start_date when the user explicitly mentions "
+                    "a time reference (e.g. 'yesterday', 'last week', 'last month', 'earlier this week'), using the Reference date windows "
+                    "in [Current Date & Time]. Leave UNSET when no timeframe is mentioned — NEVER invent placeholder dates."
                 ),
             },
             "end_date": {
                 "type": "STRING",
-                "description": "Optional inclusive UTC end date (YYYY-MM-DD) paired with start_date.",
+                "description": (
+                    "Optional inclusive UTC end date (YYYY-MM-DD) paired with start_date. "
+                    "ONLY set when the user explicitly mentions a timeframe; leave UNSET otherwise."
+                ),
             },
             "event_type": {
                 "type": "STRING",
                 "enum": ["conflict", "milestone", "anxiety_spike", "breakthrough", "daily_stressor", "general"],
                 "description": (
-                    "Filter by stored episode category: 'conflict' (arguments/fights), 'milestone' (wins/streaks/achievements), "
+                    "Optional stored episode category: 'conflict' (fights/arguments), 'milestone' (wins/streaks/achievements), "
                     "'anxiety_spike' (panic attacks/acute anxiety), 'breakthrough' (personal realizations), "
-                    "'daily_stressor' (rent/exams/work/medical stressors), or 'general'."
+                    "'daily_stressor' (rent/exams/specific hassles), or 'general'. "
+                    "ONLY set event_type when the user asks for one specific category; leave UNSET for broad questions like "
+                    "'what stressed me out' or 'what happened last week/month' so anxiety spikes, conflicts, and daily stressors are all returned."
                 ),
             },
             "person": {
                 "type": "STRING",
                 "description": (
-                    "Person name or relationship mentioned (e.g. 'Marcus', 'Priya', 'manager', 'landlord', 'parents'). "
-                    "Matched case-insensitively against peopleMentioned and eventSummary."
+                    "Actual person name or human relationship ONLY (e.g. 'Marcus', 'Priya', 'manager', 'landlord', 'parents'). "
+                    "Matched case-insensitively against peopleMentioned and eventSummary. "
+                    "Never put abstract topics or timeframes here (e.g. do not pass 'childhood' or 'work')."
                 ),
             },
             "status": {

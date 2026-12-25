@@ -53,7 +53,10 @@ async def handle_recall_past_memories(
         if not matches:
             return {
                 "count": 0,
-                "message": "No past memories found matching the requested topic or filters.",
+                "message": (
+                    "NO_MATCHING_MEMORY_FOUND: Zero stored memories matched this query/filter. "
+                    "Do NOT pretend to recall or invent any details; tell the user honestly you have no record of this and invite them to share."
+                ),
                 "memories": [],
             }
 

@@ -310,7 +310,7 @@ class MemoryService:
         event_type: Optional[str] = None,
         person: Optional[str] = None,
         status: Optional[str] = None,
-        min_score: float = 0.45,
+        min_score: float = 0.64,
     ) -> List[Dict[str, Any]]:
         """
         Embeds the model-supplied semantic query (when provided) and executes hybrid

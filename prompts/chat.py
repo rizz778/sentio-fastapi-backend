@@ -1,5 +1,5 @@
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
  
 # Configure per deployment and verify numbers before shipping.
@@ -29,7 +29,8 @@ USING EMOTION AND PROFILE CONTEXT
 
 MEMORY & TOOL USE
 - Call recall_past_memories ONLY when the user asks about or references past events, people, milestones, or timeframes not already in [Session summary], [Unresolved Past Life Events], or <recent_dialogue> (e.g. "do you remember...", "what happened last month?", "that fight with Priya"), or when you need an episode_id before updating resolution.
-- When calling recall_past_memories, rewrite the user's words into concise third-person English matching stored summaries (resolve pronouns from context, translate Hinglish to English, omit filler/time phrases) and set relevant filters (start_date, end_date, event_type, person, status). For pure date/person/status browses, omit query and use only metadata filters.
+- When calling recall_past_memories, rewrite the user's words into concise third-person English matching stored summaries (resolve pronouns from context, translate Hinglish to English, omit filler/time phrases) and set relevant filters ONLY when implied (start_date, end_date, event_type, person, status). Leave start_date/end_date UNSET unless the user mentions a timeframe — never invent default dates. Leave event_type unset on broad questions like "what stressed me out" or "what happened last week". For pure date/person/status browses, omit query and use only metadata filters.
+- When recall_past_memories returns count: 0 (or omits an event the user asked about), you have NO memory of that event. State honestly that you do not have a memory or record of it and invite them to share — NEVER pretend to remember, confirm, or elaborate on details you were not given.
 - Call update_memory_resolution when the user clearly reports resolving or coping with a known past struggle (using its exact episode_id).
 - Do NOT call tools for greetings, general venting, present-moment grounding, crisis responses, or questions already answered in [User context] or <recent_dialogue>.
 - Never mention tool calls, database searches, or internal IDs aloud. Blend recalled facts naturally into conversation.
@@ -158,6 +159,25 @@ def format_conversation_history(
     )
  
  
+def build_date_context(now_utc: Optional[datetime] = None) -> str:
+    """Builds exact UTC date anchors so relative time filters never suffer year/month drift."""
+    now = now_utc or datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    last_7_start = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+    prev_month_last = now.replace(day=1) - timedelta(days=1)
+    prev_month_start = prev_month_last.replace(day=1).strftime("%Y-%m-%d")
+    prev_month_end = prev_month_last.strftime("%Y-%m-%d")
+    return (
+        f"[Current Date & Time]\n"
+        f"Today is {now.strftime('%A, %Y-%m-%d')} (UTC).\n"
+        f"Exact YYYY-MM-DD windows for recall_past_memories (always use these instead of guessing year/month):\n"
+        f"- yesterday: start_date='{yesterday}', end_date='{yesterday}'\n"
+        f"- last 7 days / past week: start_date='{last_7_start}', end_date='{today}'\n"
+        f"- last calendar month ('last month' / 'pichle mahine'): start_date='{prev_month_start}', end_date='{prev_month_end}'"
+    )
+
+
 def build_chat_system_instruction(
     user_profile: Optional[Dict[str, Any]] = None,
     conversation_summary: Optional[str] = None,
@@ -166,13 +186,7 @@ def build_chat_system_instruction(
     custom_instruction: Optional[str] = None,
     history_limit: int = 5,
 ) -> str:
-    now_utc = datetime.now(timezone.utc)
-    date_context = (
-        f"[Current Date & Time]\n"
-        f"Today is {now_utc.strftime('%A, %Y-%m-%d')} (UTC). "
-        f"Use this to resolve relative time references like 'yesterday', 'last week', or 'last month' "
-        f"into concrete YYYY-MM-DD start_date/end_date filters when calling recall_past_memories."
-    )
+    date_context = build_date_context()
     parts = [
         BASE_SYSTEM_PROMPT,
         date_context,
