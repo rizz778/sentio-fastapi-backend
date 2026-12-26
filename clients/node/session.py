@@ -125,7 +125,7 @@ class SessionClient(BaseNodeClient):
         timestamp: Optional[str] = None,
     ) -> None:
         """Schedules non-blocking async persist task so live voice audio is never blocked."""
-        asyncio.create_task(
+        task = asyncio.create_task(
             self._send_message_task(
                 session_id=session_id,
                 sender=sender,
@@ -137,6 +137,14 @@ class SessionClient(BaseNodeClient):
                 timestamp=timestamp,
             )
         )
+
+        def _log_task_exception(t: asyncio.Task) -> None:
+            if not t.cancelled() and t.exception() is not None:
+                logger.error(
+                    f"[SessionClient] Unhandled error persisting message for session {session_id}: {t.exception()}"
+                )
+
+        task.add_done_callback(_log_task_exception)
 
 
 session_client = SessionClient()
